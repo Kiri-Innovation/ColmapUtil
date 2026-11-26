@@ -4,21 +4,12 @@ import { ViewContextMenu } from './components/common/ViewContextMenu';
 import './SplatvBenchmark.css';
 import { useSplatvPlayback, playbackPeriod } from './useSplatvPlayback';
 import { useSplatvFocus } from './useSplatvFocus';
+import { useGaussianStats, formatFileSize, formatPointCount } from './gaussianStats';
 
 const DEFAULT_VIEW_STORAGE_KEY = 'colmaputil.default_view';
 const HELPERS_KEY = 'colmaputil.splatv.helpers';
 const HELPER_MODES = ['both', 'axes', 'off'];
 const HELPER_LABELS = { both: '网格和坐标轴', axes: '仅坐标轴', off: '不显示辅助' };
-
-function readFileSize(url) {
-  return fetch(url, { headers: { Range: 'bytes=0-0' } })
-    .then((response) => {
-      const range = response.headers.get('content-range');
-      const size = range?.match(/\/(\d+)$/)?.[1] || response.headers.get('content-length');
-      return size ? Number(size) : null;
-    })
-    .catch(() => null);
-}
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes)) return '未知';
@@ -27,11 +18,13 @@ function formatBytes(bytes) {
 
 /**
  * Deliberately small performance harness. It is selected only by
- * `?embed=splatv&src=...`; the normal COLMAP application is untouched.
+ * `?embed=splatv&src=...` or `?embed=ftgsply&src=...`; the normal COLMAP application is untouched.
  */
 export default function SplatvBenchmark() {
   const src = new URLSearchParams(window.location.search).get('src');
-  const staticPly = new URLSearchParams(window.location.search).get('format') === 'ply-3dgs';
+  const ftgsPly = new URLSearchParams(window.location.search).get('embed') === 'ftgsply';
+  const viewerId = ftgsPly ? 'ftgsply_scene' : 'splatv_scene';
+  const staticPly = !ftgsPly && new URLSearchParams(window.location.search).get('format') === 'ply-3dgs';
   const showHud = ['hud', 'debug'].some(key => new URLSearchParams(window.location.search).get(key) === '1');
   const debug = new URLSearchParams(window.location.search).get('debug') === '1';
   const canvasRef = useRef(null);
@@ -46,14 +39,12 @@ export default function SplatvBenchmark() {
   };
   const startedAtRef = useRef(performance.now());
   const [fps, setFps] = useState(0);
-  const [fileSize, setFileSize] = useState(null);
-  const [vertexCount, setVertexCount] = useState(null);
   const [status, setStatus] = useState(src ? '加载、解析与首次深度排序中' : '缺少 src 参数');
   const [elapsed, setElapsed] = useState(0);
   const [firstFrameMs, setFirstFrameMs] = useState(null);
-  const playback = useSplatvPlayback(playbackPeriod(new URLSearchParams(window.location.search).get('playback_period')), !staticPly, true);
+  const playback = useSplatvPlayback(playbackPeriod(new URLSearchParams(window.location.search).get('playback_period')), !staticPly, true, ftgsPly ? 'colmaputil.ftgsply.playback' : undefined);
   const timelineRef = useRef(null);
-  const activeFocus = useSplatvFocus(canvasRef, timelineRef, playback);
+  const activeFocus = useSplatvFocus(canvasRef, timelineRef, playback, viewerId);
   useEffect(() => { playback.setSuspended(activeFocus === null); }, [activeFocus, playback.setSuspended]);
   const [redrawVersion, setRedrawVersion] = useState(0);
   const [cameraState, setCameraState] = useState(null);
@@ -126,10 +117,10 @@ export default function SplatvBenchmark() {
     window.addEventListener('message', onMessage);
     if (cameraState && !announcedReadyRef.current) {
       announcedReadyRef.current = true;
-      window.parent.postMessage({ type: 'hololab-viewer-ready', viewer_id: 'splatv_scene' }, window.location.origin);
+      window.parent.postMessage({ type: 'hololab-viewer-ready', viewer_id: viewerId }, window.location.origin);
     }
     return () => window.removeEventListener('message', onMessage);
-  }, [applyView, cameraState]);
+  }, [applyView, cameraState, viewerId]);
 
   useEffect(() => {
     if (cameraState && !factoryViewRef.current) factoryViewRef.current = captureView();
@@ -171,14 +162,17 @@ export default function SplatvBenchmark() {
   const sceneManager = useMemo(() => {
     if (!src) return null;
     const scene = new SceneManager();
-    // Explicit type: proxy URLs need not end in .ply or .splatv.
-    scene.addObject('benchmark-splatv', src, [0, 0, 0], [0, 0, 0], [1, 1, 1], null, staticPly ? 'ply' : 'splatv', staticPly ? '3dgs' : '4dgs');
+    // FTGS retains its .ftgs.ply pathname for the native loader contract.
+    // The legacy SplaTV/static PLY entries still support opaque proxy URLs.
+    scene.addObject('benchmark-splatv', src, [0, 0, 0], [0, 0, 0], [1, 1, 1], null, staticPly || ftgsPly ? 'ply' : 'splatv', staticPly ? '3dgs' : '4dgs');
     return scene;
-  }, [src, staticPly]);
+  }, [src, staticPly, ftgsPly]);
+
+  const { fileSize, vertexCount, progress, downloadProgress, loaded: statsLoaded, failed: statsFailed } = useGaussianStats(src, sceneManager);
+  const statsText = [formatFileSize(fileSize), formatPointCount(vertexCount)].filter(value => value !== null).join(' · ');
 
   useEffect(() => {
     if (!src || firstFrameMs !== null) return undefined;
-    readFileSize(src).then(setFileSize);
     const timer = window.setInterval(() => setElapsed(performance.now() - startedAtRef.current), 100);
     return () => window.clearInterval(timer);
   }, [src, firstFrameMs]);
@@ -202,21 +196,22 @@ export default function SplatvBenchmark() {
   }, [activeFocus, showHud]);
 
   const loaded = useCallback(() => {
-    const model = sceneManager?.getObject('benchmark-splatv');
-    setVertexCount(model?.vertexCount ?? null);
+    if (!statsLoaded()) return;
     const duration = performance.now() - startedAtRef.current;
     setFirstFrameMs(duration);
     setElapsed(duration);
     setStatus('首帧已就绪');
-  }, [sceneManager]);
-  const loadError = useCallback(error => setStatus(`加载失败：${error?.message || String(error)}`), []);
+  }, [statsLoaded]);
+  const loadError = useCallback(error => {
+    if (statsFailed(error)) setStatus(`加载失败：${error?.message || String(error)}`);
+  }, [statsFailed]);
 
   if (!src) {
     return <main className="splatv-benchmark"><div className="splatv-hud">需要：?embed=splatv&amp;src=&lt;.splatv URL&gt;</div></main>;
   }
 
   return (
-    <main className="splatv-benchmark" data-active-focus={activeFocus ?? 'none'}>
+    <main className="splatv-benchmark" data-viewer={ftgsPly ? 'ftgsply' : staticPly ? 'ply-3dgs' : 'splatv'} data-active-focus={activeFocus ?? 'none'}>
       <button type="button" className="splatv-helpers nodrag nowheel" data-helper-mode={helpers}
         aria-label={`辅助显示：${HELPER_LABELS[helpers]}；点击切换`}
         title={`当前：${HELPER_LABELS[helpers]}；点击切换`} onClick={cycleHelpers}>
@@ -235,9 +230,21 @@ export default function SplatvBenchmark() {
         title={`实际加载的 SplaTV 构建版本：${__VIEWER_BUILD_ID__}`}>
         {__VIEWER_BUILD_ID__}
       </span>
-      <canvas ref={canvasRef} className="splatv-canvas" tabIndex={0} aria-label="SplaTV 3D view" onContextMenu={(event) => {
+      <canvas ref={canvasRef} className="splatv-canvas" tabIndex={0} aria-label={ftgsPly ? 'FreeTimeGS PLY 4D view' : 'SplaTV 3D view'} onContextMenu={(event) => {
         event.preventDefault(); const view = captureView(); if (view) setCtxMenu({ x: event.clientX, y: event.clientY, view });
       }} />
+      {statsText && <span className="splatv-stats">{statsText}</span>}
+      {progress && <div className="splatv-download" role="status">
+        <span>{progress.phase === 'downloading'
+          ? (progress.totalBytes > 0
+            ? `下载中 ${Math.floor(progress.loadedBytes / progress.totalBytes * 100)}%`
+            : `下载中${progress.loadedBytes ? ` · 已接收 ${formatFileSize(progress.loadedBytes)}` : ''}`)
+          : progress.phase === 'processing' ? '解析 / 首次排序中…'
+            : progress.phase === 'cancelled' ? '下载已中断' : '加载失败'}</span>
+        {['downloading', 'processing'].includes(progress.phase) && <progress
+          aria-label="模型下载进度" max={progress.totalBytes > 0 && progress.phase === 'downloading' ? progress.totalBytes : undefined}
+          value={progress.totalBytes > 0 && progress.phase === 'downloading' ? progress.loadedBytes : undefined} />}
+      </div>}
       {showHud && <aside className="splatv-hud" aria-live="polite">
         <div>Build {__VIEWER_BUILD_ID__}</div>
         <div><b>{status}</b></div>
@@ -248,8 +255,8 @@ export default function SplatvBenchmark() {
         <div>{firstFrameMs === null ? `耗时 ${(elapsed / 1000).toFixed(1)} s` : `首帧 ${(firstFrameMs / 1000).toFixed(2)} s`}</div>
         <div className="splatv-help">拖拽旋转 · 滚轮缩放</div>
       </aside>}
-      {staticPly && status.startsWith('加载失败') && <div className="splatv-hud" role="alert">{status}</div>}
-      {!staticPly && <div className="splatv-time-control nodrag nowheel" ref={timelineRef} tabIndex={0} aria-label="时间轴交互区域">
+      {(staticPly || ftgsPly) && status.startsWith('加载失败') && <div className="splatv-hud" role="alert">{status}</div>}
+      {!staticPly && <div className="splatv-time-control nodrag nowheel" ref={timelineRef} tabIndex={0} aria-label={ftgsPly ? 'FTGS 归一化时间轴 0–1' : '时间轴交互区域'}>
         <span ref={playback.labelRef}>{playback.initial.mode === 'auto' ? '自动' : '手动'} {playback.initial.time.toFixed(2)}</span>
         <div className="splatv-time-track" ref={playback.trackRef}
           onPointerDown={playback.pointerDown} onPointerMove={playback.pointerMove}
@@ -274,6 +281,7 @@ export default function SplatvBenchmark() {
         showAxes={helpers !== 'off'}
         onCameraStateReady={setCameraState}
         onLoadComplete={loaded}
+        onDownloadProgress={downloadProgress}
         onError={loadError}
       />
       {ctxMenu && <ViewContextMenu

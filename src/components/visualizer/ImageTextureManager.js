@@ -5,7 +5,7 @@
  */
 
 import { createImageCache } from '../../utils/textureCaching.js';
-import { resolveImageFromLoadedAsync } from '../../utils/imageFileUtils.js';
+import { resolveImageFromLoaded, resolveImageFromLoadedAsync } from '../../utils/imageFileUtils.js';
 import {
   FRUSTUM_TEXTURE_MAX_DIM,
   IDLE_CALLBACK_TIMEOUT_MS,
@@ -77,10 +77,11 @@ export class ImageTextureManager {
         const imageId = f.image?.imageId;
         const isSelected = imageId === selectedImageId;
         if (!(showImagePlane || isSelected) || !f.image?.name) continue;
-        if (!f.imageFile && !loadedFiles) continue;
+        const resolvedFile = f.imageFile ?? (loadedFiles ? resolveImageFromLoaded(loadedFiles, f.image.name) : null) ?? null;
+        if (!resolvedFile && !loadedFiles?.imageSource) continue;
         visible.push({
           imageId,
-          imageFile: f.imageFile ?? null,
+          imageFile: resolvedFile,
           imageName: f.image.name,
           isSelected,
           loadedFiles: loadedFiles ?? null,
@@ -99,10 +100,17 @@ export class ImageTextureManager {
       }
     };
 
-    const setOne = (imageId, bitmap, hasAlpha) => {
-      if (gen !== this._gen) return;
+    const setOne = (imageId, bitmap, hasAlpha, file, isSelected) => {
+      if (gen !== this._gen) {
+        bitmap?.close?.();
+        return;
+      }
+      const prev = this._map.get(imageId);
+      if (prev?.bitmap && prev.bitmap !== bitmap) {
+        prev.bitmap.close?.();
+      }
       if (bitmap) {
-        this._map.set(imageId, { bitmap, hasAlpha });
+        this._map.set(imageId, { bitmap, hasAlpha, file, isSelected });
       } else {
         this._map.delete(imageId);
       }
@@ -111,18 +119,22 @@ export class ImageTextureManager {
 
     const loadOne = (imageId, file, imageName, isSelected, hasAlpha) => {
       if (!file) return;
+      const existing = this._map.get(imageId);
+      if (existing && existing.file === file && existing.isSelected === isSelected && existing.bitmap) {
+        return;
+      }
       if (isSelected) {
         createImageBitmap(file)
-          .then((bitmap) => setOne(imageId, bitmap, hasAlpha))
+          .then((bitmap) => setOne(imageId, bitmap, hasAlpha, file, isSelected))
           .catch(() => {
             getBlobUrlForFrustumImage(file, imageName)
               .then(blobUrlToBitmap)
-              .then((bitmap) => setOne(imageId, bitmap, hasAlpha));
+              .then((bitmap) => setOne(imageId, bitmap, hasAlpha, file, isSelected));
           });
       } else {
         getBlobUrlForFrustumImage(file, imageName)
           .then(blobUrlToBitmap)
-          .then((bitmap) => setOne(imageId, bitmap, hasAlpha));
+          .then((bitmap) => setOne(imageId, bitmap, hasAlpha, file, isSelected));
       }
     };
 
@@ -141,10 +153,14 @@ export class ImageTextureManager {
     }
 
     const visibleIds = new Set(visible.map((v) => v.imageId));
-    for (const [id] of this._map) {
-      if (!visibleIds.has(id)) this._map.delete(id);
+    for (const [id, entry] of this._map) {
+      if (!visibleIds.has(id)) {
+        entry?.bitmap?.close?.();
+        this._map.delete(id);
+      }
     }
     if (visible.length === 0) {
+      for (const entry of this._map.values()) entry?.bitmap?.close?.();
       this._map.clear();
     }
     done();

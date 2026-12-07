@@ -47,18 +47,28 @@ function maskPathCandidates(imagePath) {
   return Array.from(candidates);
 }
 
-/** Folder image resolver: resolveImage, resolveMask, listMissing. files: path -> File. */
+/** Folder image resolver: resolveImage, resolveMask, listMissing, addFiles. files: path -> File. */
 export function makeFolderImageResolver(files) {
   const byKey = new Map();
   let hasMasks = false;
 
-  for (const [path, file] of files) {
-    if (!pathLooksLikeImage(path)) continue;
-    for (const k of pathSuffixKeysForLookup(path)) {
-      if (!byKey.has(k)) byKey.set(k, file);
+  function addFiles(entries) {
+    if (!entries) return;
+    let addedMask = false;
+    for (const [path, file] of entries) {
+      if (!pathLooksLikeImage(path)) continue;
+      if (!addedMask && path.replace(/\\/g, '/').toLowerCase().includes('masks/')) {
+        addedMask = true;
+      }
+      for (const k of pathSuffixKeysForLookup(path)) {
+        if (!byKey.has(k)) byKey.set(k, file);
+      }
     }
+    if (addedMask) hasMasks = true;
   }
-  hasMasks = folderContainsMaskPaths(files);
+
+  addFiles(files);
+  if (!hasMasks) hasMasks = folderContainsMaskPaths(files);
 
   function resolveImage(name) {
     if (!name) return undefined;
@@ -89,6 +99,7 @@ export function makeFolderImageResolver(files) {
     getMask: resolveMask,
     hasMasks: () => hasMasks,
     findMissing: listMissing,
+    addFiles,
   };
 }
 

@@ -97,10 +97,38 @@ function ExtensionReceivingOverlay() {
 //
 // On mount we post `{type: 'colmap-ready'}` back to the parent so the
 // parent knows it can start sending.
+function buildEmbedFileMap(list) {
+  const fileMap = new Map();
+  for (const entry of list) {
+    if (!entry || typeof entry.name !== 'string') continue;
+    const blob = entry.blob;
+    if (!(blob instanceof Blob)) continue;
+    const file = blob instanceof File
+      ? blob
+      : new File([blob], entry.name, { type: blob.type || 'application/octet-stream' });
+    // The pickColmapDirectory helper keys off the leaf filename;
+    // any path prefix works as long as siblings share it. Use
+    // the plain filename so all files land in one directory bag.
+    fileMap.set(entry.name, file);
+  }
+  return fileMap;
+}
+
 function EmbedDataListener({ context }) {
-  const { processZipFile, processFiles } = handleFileDrop(context);
+  const handlersRef = useRef(null);
+  handlersRef.current = handleFileDrop(context);
+  const queueRef = useRef(Promise.resolve());
+  const loadGenRef = useRef(0);
   useEffect(() => {
     if (!isEmbedMode()) return;
+    const enqueue = (gen, fn) => {
+      queueRef.current = queueRef.current
+        .catch(() => {})
+        .then(() => {
+          if (gen !== loadGenRef.current) return;
+          return fn();
+        });
+    };
     const handler = (event) => {
       const d = event?.data;
       if (!d || typeof d !== 'object') return;
@@ -110,28 +138,39 @@ function EmbedDataListener({ context }) {
         if (!(blob instanceof Blob)) return;
         const name = typeof d.name === 'string' && d.name ? d.name : 'colmap.zip';
         const file = blob instanceof File ? blob : new File([blob], name, { type: 'application/zip' });
-        processZipFile(file);
+        const gen = ++loadGenRef.current;
+        enqueue(gen, () => handlersRef.current.processZipFile(file));
         return;
       }
 
       if (d.type === 'colmap-load-files') {
         const list = Array.isArray(d.files) ? d.files : null;
         if (!list || list.length === 0) return;
-        const fileMap = new Map();
-        for (const entry of list) {
-          if (!entry || typeof entry.name !== 'string') continue;
-          const blob = entry.blob;
-          if (!(blob instanceof Blob)) continue;
-          const file = blob instanceof File
-            ? blob
-            : new File([blob], entry.name, { type: blob.type || 'application/octet-stream' });
-          // The pickColmapDirectory helper keys off the leaf filename;
-          // any path prefix works as long as siblings share it. Use
-          // the plain filename so all files land in one directory bag.
-          fileMap.set(entry.name, file);
-        }
+        const fileMap = buildEmbedFileMap(list);
         if (fileMap.size === 0) return;
-        processFiles(fileMap);
+        const gen = ++loadGenRef.current;
+        enqueue(gen, () => handlersRef.current.processFiles(fileMap));
+        return;
+      }
+
+      if (d.type === 'colmap-append-points') {
+        const list = Array.isArray(d.files) ? d.files : null;
+        if (!list || list.length === 0) return;
+        const fileMap = buildEmbedFileMap(list);
+        if (fileMap.size === 0) return;
+        const gen = loadGenRef.current;
+        const reset = Boolean(d.reset);
+        enqueue(gen, () => handlersRef.current.appendPointFiles(fileMap, { reset }));
+        return;
+      }
+
+      if (d.type === 'colmap-append-images') {
+        const list = Array.isArray(d.files) ? d.files : null;
+        if (!list || list.length === 0) return;
+        const fileMap = buildEmbedFileMap(list);
+        if (fileMap.size === 0) return;
+        const gen = loadGenRef.current;
+        enqueue(gen, () => handlersRef.current.appendImageFiles(fileMap));
         return;
       }
     };
@@ -142,7 +181,7 @@ function EmbedDataListener({ context }) {
       }
     } catch { /* parent gone */ }
     return () => window.removeEventListener('message', handler);
-  }, [processZipFile, processFiles]);
+  }, []);
   return null;
 }
 

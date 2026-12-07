@@ -1117,10 +1117,96 @@ export function handleFileDrop(context) {
     }
   }
 
+  /**
+   * Incrementally append (or replace when options.reset) points3D + optional points_t
+   * into the currently loaded colmapData without resetting view, timeline, or cameras.
+   */
+  async function appendPointFiles(files, options = {}) {
+    if (!files || files.size === 0) return;
+    let points3DFile = null;
+    let pointsTFile = null;
+    for (const [, file] of files) {
+      const name = file.name.toLowerCase();
+      if (name === 'points3d.bin' || (name === 'points3d.txt' && !points3DFile?.name.endsWith('.bin'))) {
+        points3DFile = file;
+      } else if (name === 'points_t.bin' || (name === 'points_t.txt' && !pointsTFile?.name.endsWith('.bin'))) {
+        pointsTFile = file;
+      }
+    }
+    if (!points3DFile) return;
+
+    const [parsedPoints, timesMap] = await Promise.all([
+      points3DFile.name.endsWith('.bin')
+        ? points3DFile.arrayBuffer().then(parsePoints3DBinary)
+        : points3DFile.text().then(parsePoints3DText),
+      pointsTFile
+        ? (pointsTFile.name.endsWith('.bin')
+            ? pointsTFile.arrayBuffer().then(parsePointsTBinary)
+            : pointsTFile.text().then(parsePointsTText))
+        : Promise.resolve(null),
+    ]);
+
+    if (timesMap) {
+      for (const pt of parsedPoints.values()) {
+        pt.t = timesMap.has(pt.point3DId) ? timesMap.get(pt.point3DId) : null;
+      }
+    }
+
+    const reset = Boolean(options.reset);
+    setColmapData((prev) => {
+      if (!prev) return prev;
+      const nextCloud = reset ? new Map() : new Map(prev.pointCloud ?? []);
+      for (const [id, pt] of parsedPoints) {
+        nextCloud.set(id, pt);
+      }
+      const nextCount = nextCloud.size;
+      let sum = 0;
+      let cnt = 0;
+      for (const pt of nextCloud.values()) {
+        if (pt.error >= 0) {
+          sum += pt.error;
+          cnt++;
+        }
+      }
+      const nextAvgError = cnt > 0 ? sum / cnt : 0;
+      return {
+        ...prev,
+        pointCloud: nextCount > 0 ? nextCloud : undefined,
+        pointCloudPointCount: nextCount,
+        pointCloudAverageError: nextAvgError,
+      };
+    });
+  }
+
+  /**
+   * Incrementally attach raster thumbnail/image files into the current loadedFiles
+   * resolver without clearing existing textures or resetting camera/timeline state.
+   */
+  function appendImageFiles(files) {
+    if (!files || files.size === 0 || !fileMapHasRasterImagePaths(files)) return;
+    setLoadedFiles((prev) => {
+      if (!prev) return prev;
+      let resolver = prev.imageResolver;
+      if (resolver?.addFiles) {
+        resolver.addFiles(files);
+      } else {
+        resolver = makeFolderImageResolver(files);
+      }
+      return {
+        ...prev,
+        imageResolver: resolver,
+        canResolveRasterImages: true,
+        imageRevision: (prev.imageRevision ?? 0) + 1,
+      };
+    });
+  }
+
   return {
     handleDrop,
     handleDragOver,
     processFiles: processFilesWithSource,
+    appendPointFiles,
+    appendImageFiles,
     processZipFile,
     handleBrowse,
     toggleDatasetVisualization,

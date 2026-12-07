@@ -505,8 +505,6 @@ export function ColmapVisualizer() {
         continue;
       }
 
-      const imageFile = resolveImageFromLoaded(loadedFiles, image.name);
-
       result.push({
         image,
         camera,
@@ -518,12 +516,11 @@ export function ColmapVisualizer() {
           w: quaternionObj.w,
         },
         datasetIndex: image.datasetIndex ?? 0,
-        imageFile,
       });
     }
 
     return result;
-  }, [colmapData, loadedFiles]);
+  }, [colmapData]);
 
   // Point IDs observed by selected camera
   const selectedImagePointIds = useMemo(() => {
@@ -1047,97 +1044,179 @@ export function ColmapVisualizer() {
     }
   }, []);
 
+  // colmap4d time gating for image planes: share the point cloud window (pointSigmaNs), so
+  // planes live and die with the point cloud. Selected camera is always kept (interaction
+  // floor); timeless images always shown. Planes hard-cut at the outer edge (sigma+soft) so
+  // they persist through the frustum's soft fade. Sharing this filtered list with
+  // ImageTextureManager ensures huge 4D sequences only decode textures in the active window.
+  const planeFrustums = useMemo(() => {
+    if (!frustums.length) return [];
+    if (!timeActive) return frustums;
+    return frustums.filter((f) => {
+      if (f.image.imageId === selectedImageId) return true;
+      const t = f.image.t;
+      if (t === null || t === undefined) return true;
+      return Math.abs(Number(t) - currentNs) <= pointSigmaNs + camSoftNs;
+    });
+  }, [frustums, timeActive, selectedImageId, currentNs, pointSigmaNs, camSoftNs]);
+
+  // Notify embedded host (e.g. HoloLab Colmap4DPreview) of the active time window so it can
+  // prioritize thumbnail fetches for currently visible cameras and defer out-of-window frames.
+  useEffect(() => {
+    if (window.parent === window || !colmapData) return;
+    const timer = window.setTimeout(() => {
+      try {
+        window.parent.postMessage(
+          {
+            type: 'colmap-time-window',
+            hasTime: timeActive,
+            minNs: timeRange.minNs,
+            maxNs: timeRange.maxNs,
+            currentNs,
+            sigmaNs: pointSigmaNs + camSoftNs,
+            posFrac: timePosFrac,
+            sigmaFrac: timeSigmaFrac,
+          },
+          window.location.origin
+        );
+      } catch { /* parent gone */ }
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [colmapData, timeActive, timeRange.minNs, timeRange.maxNs, currentNs, pointSigmaNs, camSoftNs, timePosFrac, timeSigmaFrac]);
+
   const imageTextureManagerRef = useRef(null);
   if (!imageTextureManagerRef.current) {
     imageTextureManagerRef.current = new ImageTextureManager({ onTextureMapUpdate: handleTextureMapUpdate });
   }
   useEffect(() => {
     imageTextureManagerRef.current?.update(
-      frustums,
+      planeFrustums,
       showImagePlane,
       selectedImageId,
       frustumRasterOk ? loadedFiles : null,
       frustumRasterOk
     );
-  }, [frustums, showImagePlane, selectedImageId, loadedFiles, frustumRasterOk]);
+  }, [planeFrustums, showImagePlane, selectedImageId, loadedFiles, frustumRasterOk]);
 
+  // Cleanup all image plane WebGL resources on unmount or GL context change.
+  useEffect(() => {
+    const map = imagePlaneMeshMapRef.current;
+    return () => {
+      const pl = pipelineRef.current;
+      for (const [, { obj, texture }] of map) {
+        if (pl) pl.removeObject(obj.id);
+        if (gl) {
+          if (obj.vertexBuffer) gl.deleteBuffer(obj.vertexBuffer);
+          if (obj.elementBuffer) gl.deleteBuffer(obj.elementBuffer);
+          if (texture) gl.deleteTexture(texture);
+        }
+      }
+      map.clear();
+    };
+  }, [gl]);
+
+  // Incrementally sync image plane meshes & textures so streaming thumbnails upload each
+  // WebGL texture once (O(N)) instead of tearing down and re-uploading every frustum (O(N^2)).
   useEffect(() => {
     const pipeline = pipelineRef.current;
     const map = imagePlaneMeshMapRef.current;
     if (!gl || !pipeline) return;
 
-    const removeAll = () => {
-      const pl = pipelineRef.current;
-      for (const [, { obj, texture }] of map) {
-        if (pl) pl.removeObject(obj.id);
-        if (obj.vertexBuffer) gl.deleteBuffer(obj.vertexBuffer);
-        if (obj.elementBuffer) gl.deleteBuffer(obj.elementBuffer);
-        if (texture) gl.deleteTexture(texture);
-      }
-      map.clear();
+    const disposeEntry = (entry) => {
+      pipeline.removeObject(entry.obj.id);
+      if (entry.obj.vertexBuffer) gl.deleteBuffer(entry.obj.vertexBuffer);
+      if (entry.obj.elementBuffer) gl.deleteBuffer(entry.obj.elementBuffer);
+      if (entry.texture) gl.deleteTexture(entry.texture);
     };
-    removeAll();
 
-    if (!frustums.length) return;
-
-    // colmap4d time gating for image planes: share the point cloud window (pointSigmaNs), so
-    // planes live and die with the point cloud. Selected camera is always kept (interaction
-    // floor); timeless images always shown. Planes hard-cut at the outer edge (sigma+soft) so
-    // they persist through the frustum's soft fade. (Hovered out-of-window cameras still show
-    // their frustum outline via the lines effect; plane rebuild stays tied to selection only to
-    // avoid per-hover texture churn on large models.)
-    const planeFrustums = timeActive
-      ? frustums.filter((f) => {
-          if (f.image.imageId === selectedImageId) return true;
-          const t = f.image.t;
-          if (t === null || t === undefined) return true;
-          return Math.abs(Number(t) - currentNs) <= pointSigmaNs + camSoftNs;
-        })
-      : frustums;
-
-    const list = buildImagePlaneMeshObjects(gl, planeFrustums, textureMapRef.current, {
-      cameraScale,
-      selectedImageId,
-      showImagePlane,
-      allowRasterTextures: frustumRasterOk,
-    });
-    
-    // Show matches and selected match
-    const isShowingMatches = selectedImageId !== null && imageDetailId !== null && selectedImageId === imageDetailId && showMatchesInModal;
-    const hasMatchedSelected = isShowingMatches && matchedImageId !== null;
-    
-    for (const { imageId, obj, texture } of list) {
-      // Material by state
-      let material = null;
-      
-      if (selectedImageId === null) {
-        // No camera selected: all images 0.9 alpha
-        material = unlitMaterialNoSelectionRef.current;
-      } else {
-        const isSelected = imageId === selectedImageId;
-        const isMatchedSelected = hasMatchedSelected && imageId === matchedImageId;
-        
-        if (isMatchedSelected) {
-          // Matched and selected: 0.7 alpha
-          material = unlitMaterialMatchedSelectedRef.current;
-        } else if (isSelected) {
-          // Selected image: 1.0 alpha
-          material = unlitMaterialSelectedRef.current;
-        } else {
-          // Unselected: 0.3 alpha
-          material = unlitMaterialUnselectedRef.current;
+    const texMap = textureMapRef.current;
+    const desired = new Map();
+    if (frustumRasterOk && planeFrustums.length > 0) {
+      for (const f of planeFrustums) {
+        const imageId = f.image.imageId;
+        if ((showImagePlane || imageId === selectedImageId) && texMap?.get(imageId)?.bitmap) {
+          desired.set(imageId, f);
         }
       }
-      
-      if (material) {
-        obj.material = material;
-      }
-      
-      pipeline.addObject(obj);
-      map.set(imageId, { obj, texture });
     }
-    return removeAll;
-  }, [gl, frustums, cameraScale, selectedImageId, showImagePlane, textureMapVersion, imageDetailId, showMatchesInModal, matchedImageId, frustumRasterOk, timeActive, currentNs, pointSigmaNs, camSoftNs]);
+
+    for (const [imageId, entry] of map) {
+      if (!desired.has(imageId)) {
+        disposeEntry(entry);
+        map.delete(imageId);
+      }
+    }
+
+    if (desired.size === 0) return;
+
+    const isShowingMatches = selectedImageId !== null && imageDetailId !== null && selectedImageId === imageDetailId && showMatchesInModal;
+    const hasMatchedSelected = isShowingMatches && matchedImageId !== null;
+
+    const pickMaterial = (imageId) => {
+      if (selectedImageId === null) return unlitMaterialNoSelectionRef.current;
+      if (hasMatchedSelected && imageId === matchedImageId) return unlitMaterialMatchedSelectedRef.current;
+      if (imageId === selectedImageId) return unlitMaterialSelectedRef.current;
+      return unlitMaterialUnselectedRef.current;
+    };
+
+    const toBuild = [];
+    for (const [imageId, f] of desired) {
+      const texEntry = texMap?.get(imageId);
+      const nextBitmap = texEntry?.bitmap ?? null;
+      const existing = map.get(imageId);
+      const geomSame = existing
+        && existing.cameraScale === cameraScale
+        && existing.camera === f.camera
+        && existing.posX === f.position[0]
+        && existing.posY === f.position[1]
+        && existing.posZ === f.position[2]
+        && existing.qx === f.quaternion.x
+        && existing.qy === f.quaternion.y
+        && existing.qz === f.quaternion.z
+        && existing.qw === f.quaternion.w;
+
+      if (geomSame && existing.bitmap === nextBitmap) {
+        const material = pickMaterial(imageId);
+        if (material) existing.obj.material = material;
+        continue;
+      }
+      if (existing) {
+        disposeEntry(existing);
+        map.delete(imageId);
+      }
+      toBuild.push(f);
+    }
+
+    if (toBuild.length > 0) {
+      const list = buildImagePlaneMeshObjects(gl, toBuild, texMap, {
+        cameraScale,
+        selectedImageId,
+        showImagePlane,
+        allowRasterTextures: frustumRasterOk,
+      });
+      for (const { imageId, obj, texture } of list) {
+        const f = desired.get(imageId);
+        const texEntry = texMap?.get(imageId);
+        const material = pickMaterial(imageId);
+        if (material) obj.material = material;
+        pipeline.addObject(obj);
+        map.set(imageId, {
+          obj,
+          texture,
+          bitmap: texEntry?.bitmap ?? null,
+          cameraScale,
+          camera: f.camera,
+          posX: f.position[0],
+          posY: f.position[1],
+          posZ: f.position[2],
+          qx: f.quaternion.x,
+          qy: f.quaternion.y,
+          qz: f.quaternion.z,
+          qw: f.quaternion.w,
+        });
+      }
+    }
+  }, [gl, planeFrustums, cameraScale, selectedImageId, showImagePlane, textureMapVersion, imageDetailId, showMatchesInModal, matchedImageId, frustumRasterOk]);
 
   // Hex color to RGB (0-1)
   const backgroundColorRgb = useMemo(() => {

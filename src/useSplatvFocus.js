@@ -36,7 +36,9 @@ export function useSplatvFocus(canvasRef, timelineRef, playback, viewerId = 'spl
       e.preventDefault(); e.stopImmediatePropagation();
       if (activeRef.current === 'timeline') {
         const pixels = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1);
-        playbackRef.current.adjust(-pixels * 0.0002); // 100 px / notch = 2%.
+        const { adjust, trackRef } = playbackRef.current;
+        // Preserve local focus-based wheel interaction; only the track can publish.
+        adjust(-pixels * 0.0002, trackRef.current?.contains(e.target) ? e : undefined);
       }
     };
     const key = e => {

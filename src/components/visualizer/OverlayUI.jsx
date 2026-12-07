@@ -10,6 +10,7 @@ import { getTooltipProps } from '../../utils/tooltip';
 import { saveColmapAsZip } from '../../codec/export/exportingUtils.js';
 import { buildImageFilesForExport } from '../../utils/imageFileUtils.js';
 import { interpolateColor } from '../../utils/colorUtils';
+import { bindTimelineRange } from '../../timelineSync.js';
 import { computeTimeRange } from '../../utils/timeAxis';
 import { Download, Move, Image, Eye, Settings, ChevronDown, Check, MoreVertical } from 'lucide-react';
 import { FrustumWireframeIcon } from '../../assets/custom_icons';
@@ -1366,6 +1367,13 @@ function TimeScrubberBar() {
   const [softFrac, setSoftFrac] = useSetting('time', 'softFrac');
   const [renderMode, setRenderMode] = useSetting('pointCloud', 'renderMode');
 
+  const timeline = useRef(null);
+  const seek = useRef(setPosFrac);
+  seek.current = setPosFrac;
+  useEffect(() => {
+    if (range.hasTime && timeline.current) return bindTimelineRange(timeline.current, value => seek.current(value));
+  }, [range.hasTime]);
+
   if (!range.hasTime) return null;
 
   const span = range.maxNs - range.minNs;
@@ -1405,7 +1413,8 @@ function TimeScrubberBar() {
         max={1}
         step={0.001}
         value={posFrac}
-        onChange={(e) => setPosFrac(parseFloat(e.target.value))}
+        ref={timeline}
+        onChange={(event) => setPosFrac(Number(event.target.value))}
         style={{ width: '100%' }}
       />
       <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>

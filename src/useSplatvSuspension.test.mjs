@@ -7,8 +7,10 @@ import vm from 'node:vm';
 // controllable RAF clock and React hook lifecycle (no real-time sleeps).
 function harness(enabled = true, storageKey) {
   const slots = [], effects = [], rafs = new Map(), writes = [];
-  let index = 0, now = 0, nextId = 0, api;
+  const redraws = [];
+  let index = 0, now = 0, nextId = 0, api, receive;
   const context = {
+    useTimelineSync(_enabled, applySeek) { receive = applySeek; return () => {}; },
     useRef(value) { const i = index++; return slots[i] ??= { current: value }; },
     useState(value) { const i = index++; if (!(i in slots)) slots[i] = typeof value === 'function' ? value() : value;
       return [slots[i], next => { slots[i] = typeof next === 'function' ? next(slots[i]) : next; }]; },
@@ -26,12 +28,12 @@ function harness(enabled = true, storageKey) {
     setTimeout: () => ++nextId, clearTimeout() {},
   };
   const source = readFileSync(new URL('./useSplatvPlayback.js', import.meta.url), 'utf8')
-    .replace(/^import[^\n]*\n/, '').replaceAll('export ', '');
+    .replaceAll(/^import[^\n]*\n/gm, '').replaceAll('export ', '');
   vm.createContext(context);
   vm.runInContext(source + '\nthis.makePlayback = useSplatvPlayback;', context);
-  const render = () => { index = 0; api = context.makePlayback(8, enabled, true, storageKey); while (effects.length) effects.shift()(); return api; };
+  const render = () => { index = 0; api = context.makePlayback(8, enabled, true, storageKey, () => redraws.push(api.timeRef.current)); while (effects.length) effects.shift()(); return api; };
   render();
-  return { get api() { return api; }, rafs, writes,
+  return { get api() { return api; }, rafs, writes, redraws, seek(value) { receive(value); },
     suspend(value) { api.setSuspended(value); render(); },
     step(ms) { now += ms; const callbacks = [...rafs.values()]; rafs.clear(); callbacks.forEach(fn => fn(now)); },
   };
@@ -71,4 +73,19 @@ test('FTGS playback persists independently of the SplaTV preference', () => {
   const splatv = harness();
   splatv.api.adjust(.1);
   assert.equal(splatv.writes.at(-1).key, 'colmaputil.splatv.playback');
+});
+
+
+test('a remote seek updates time before requesting a draw without starting suspended playback', () => {
+  const h = harness();
+  h.seek(.76);
+  h.seek(.21);
+  assert.deepEqual(h.redraws, [.76, .21]);
+  h.step(1000);
+  assert.equal(h.api.timeRef.current, .21);
+  assert.equal(h.rafs.size, 0);
+  assert.deepEqual(h.writes, []);
+  h.suspend(false);
+  h.step(1000);
+  assert.ok(Math.abs(h.api.timeRef.current - .46) < 1e-9);
 });

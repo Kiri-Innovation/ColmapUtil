@@ -1,24 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useViewerNavigation } from './HoloEngineRuntime/src/hooks/useViewerNavigation';
 import { HoloEngineRuntime, SceneManager } from '@holoengineruntime';
 import { ViewContextMenu } from './components/common/ViewContextMenu';
 import './SplatvBenchmark.css';
 import { useSplatvPlayback, playbackPeriod } from './useSplatvPlayback';
+import { restoreViewerOrientation } from './viewerCameraFrame';
+import { panViewerCamera, useViewerRightDrag } from './useViewerRightDrag';
 import { useSplatvFocus } from './useSplatvFocus';
+import { useGaussianStats, formatFileSize, formatPointCount } from './gaussianStats';
 
 const DEFAULT_VIEW_STORAGE_KEY = 'colmaputil.default_view';
 const HELPERS_KEY = 'colmaputil.splatv.helpers';
 const HELPER_MODES = ['both', 'axes', 'off'];
 const HELPER_LABELS = { both: '网格和坐标轴', axes: '仅坐标轴', off: '不显示辅助' };
-
-function readFileSize(url) {
-  return fetch(url, { headers: { Range: 'bytes=0-0' } })
-    .then((response) => {
-      const range = response.headers.get('content-range');
-      const size = range?.match(/\/(\d+)$/)?.[1] || response.headers.get('content-length');
-      return size ? Number(size) : null;
-    })
-    .catch(() => null);
-}
 
 function formatBytes(bytes) {
   if (!Number.isFinite(bytes)) return '未知';
@@ -32,6 +26,14 @@ function formatBytes(bytes) {
 export default function SplatvBenchmark() {
   const src = new URLSearchParams(window.location.search).get('src');
   const ftgsPly = new URLSearchParams(window.location.search).get('embed') === 'ftgsply';
+  const [reloadModel] = useState(() => new URLSearchParams(window.location.search).get('reloadModel'));
+  useEffect(() => {
+    if (!reloadModel) return;
+    // Consume the iframe command. A later ordinary reload revalidates normally.
+    const page = new URL(window.location.href);
+    page.searchParams.delete('reloadModel');
+    window.history.replaceState(window.history.state, '', page);
+  }, [reloadModel]);
   const viewerId = ftgsPly ? 'ftgsply_scene' : 'splatv_scene';
   const staticPly = !ftgsPly && new URLSearchParams(window.location.search).get('format') === 'ply-3dgs';
   const showHud = ['hud', 'debug'].some(key => new URLSearchParams(window.location.search).get(key) === '1');
@@ -48,12 +50,15 @@ export default function SplatvBenchmark() {
   };
   const startedAtRef = useRef(performance.now());
   const [fps, setFps] = useState(0);
-  const [fileSize, setFileSize] = useState(null);
-  const [vertexCount, setVertexCount] = useState(null);
   const [status, setStatus] = useState(src ? '加载、解析与首次深度排序中' : '缺少 src 参数');
   const [elapsed, setElapsed] = useState(0);
   const [firstFrameMs, setFirstFrameMs] = useState(null);
-  const playback = useSplatvPlayback(playbackPeriod(new URLSearchParams(window.location.search).get('playback_period')), !staticPly, true, ftgsPly ? 'colmaputil.ftgsply.playback' : undefined);
+  const requestRenderRef = useRef(null);
+  const playback = useSplatvPlayback(
+    playbackPeriod(new URLSearchParams(window.location.search).get('playback_period')),
+    !staticPly, true, ftgsPly ? 'colmaputil.ftgsply.playback' : undefined,
+    () => requestRenderRef.current?.(),
+  );
   const timelineRef = useRef(null);
   const activeFocus = useSplatvFocus(canvasRef, timelineRef, playback, viewerId);
   useEffect(() => { playback.setSuspended(activeFocus === null); }, [activeFocus, playback.setSuspended]);
@@ -81,10 +86,26 @@ export default function SplatvBenchmark() {
       up: cam.worldUp,
       yaw: mag > 1e-6 ? Math.atan2(-dx, -dz) : 0,
       pitch: mag > 1e-6 ? Math.asin(Math.max(-1, Math.min(1, dy / mag))) : 0,
+      cameraFrame: cam.navigationFrame,
       fov: cam.targetVerticalFOV ?? 60,
       orbitTarget: [...target], orbitRadius: radius,
     };
   }, [cameraState]);
+
+  const navigation = useViewerNavigation(canvasRef, { enabled: !!src });
+  useViewerRightDrag(canvasRef, {
+    navigation,
+    enabled: !!src,
+    pan(dx, dy, canvas) {
+      const camera = cameraState?.cameraRef.current;
+      return panViewerCamera(camera, cameraState?.orbitTargetRef, camera?.viewMatrix,
+        camera?.projectionMatrix, canvas, dx, dy, cameraState?.orbitDistanceRef.current);
+    },
+    openMenu(event) {
+      const view = captureView();
+      if (view) setCtxMenu({ x: event.clientX, y: event.clientY, view });
+    },
+  });
 
   const applyView = useMemo(() => (view) => {
     const state = cameraState;
@@ -96,18 +117,10 @@ export default function SplatvBenchmark() {
     const target = view.orbitTarget;
     const yaw = Number(view.yaw) || 0, pitch = Number(view.pitch) || 0;
     const fwdH = [-Math.sin(yaw), 0, -Math.cos(yaw)];
-    const fwd = [fwdH[0] * Math.cos(pitch), Math.sin(pitch), fwdH[2] * Math.cos(pitch)];
-    const position = [target[0] - fwd[0] * view.orbitRadius, target[1] - fwd[1] * view.orbitRadius, target[2] - fwd[2] * view.orbitRadius];
-    const fov = Number.isFinite(view.fov) ? view.fov : cam.targetVerticalFOV;
-    if (position.every((v, i) => Math.abs(v - cam._position[i]) < 1e-9)
-      && target.every((v, i) => Math.abs(v - state.orbitTargetRef.current[i]) < 1e-9)
-      && cam.targetVerticalFOV === fov && state.orbitDistanceRef.current === view.orbitRadius
-      && state.orbitTargetDistanceRef.current === view.orbitRadius) return;
-    cam._position = position;
-    cam._forwardHorizontalRef = fwdH;
-    cam._yawRad = 0; cam._pitchRad = pitch;
-    cam.targetVerticalFOV = Number.isFinite(view.fov) ? view.fov : cam.targetVerticalFOV;
-    cam._cacheInvalid = true; cam._rotationCache = null; cam._viewMatrixCache = null;
+    restoreViewerOrientation(cam, view, fwdH, 0, pitch);
+    const forward = cam.rotation.map(row => row[2]);
+    cam.position = target.map((value, i) => value - forward[i] * view.orbitRadius);
+    if (Number.isFinite(view.fov)) cam.targetVerticalFOV = view.fov;
     state.orbitTargetRef.current = [...target];
     state.orbitDistanceRef.current = view.orbitRadius;
     state.orbitTargetDistanceRef.current = view.orbitRadius;
@@ -179,9 +192,11 @@ export default function SplatvBenchmark() {
     return scene;
   }, [src, staticPly, ftgsPly]);
 
+  const { fileSize, vertexCount, progress, downloadProgress, loaded: statsLoaded, failed: statsFailed } = useGaussianStats(src, sceneManager);
+  const statsText = [formatFileSize(fileSize), formatPointCount(vertexCount)].filter(value => value !== null).join(' · ');
+
   useEffect(() => {
     if (!src || firstFrameMs !== null) return undefined;
-    readFileSize(src).then(setFileSize);
     const timer = window.setInterval(() => setElapsed(performance.now() - startedAtRef.current), 100);
     return () => window.clearInterval(timer);
   }, [src, firstFrameMs]);
@@ -205,14 +220,18 @@ export default function SplatvBenchmark() {
   }, [activeFocus, showHud]);
 
   const loaded = useCallback(() => {
-    const model = sceneManager?.getObject('benchmark-splatv');
-    setVertexCount(model?.vertexCount ?? null);
+    if (!statsLoaded()) return;
     const duration = performance.now() - startedAtRef.current;
     setFirstFrameMs(duration);
     setElapsed(duration);
     setStatus('首帧已就绪');
-  }, [sceneManager]);
-  const loadError = useCallback(error => setStatus(`加载失败：${error?.message || String(error)}`), []);
+  }, [statsLoaded]);
+  const loadError = useCallback(error => {
+    if (statsFailed(error)) {
+      const reason = error?.message || String(error);
+      setStatus(`加载失败：${reloadModel ? '重新获取模型失败，' : ''}${reason}`);
+    }
+  }, [reloadModel, statsFailed]);
 
   if (!src) {
     return <main className="splatv-benchmark"><div className="splatv-hud">需要：?embed=splatv&amp;src=&lt;.splatv URL&gt;</div></main>;
@@ -238,9 +257,19 @@ export default function SplatvBenchmark() {
         title={`实际加载的 SplaTV 构建版本：${__VIEWER_BUILD_ID__}`}>
         {__VIEWER_BUILD_ID__}
       </span>
-      <canvas ref={canvasRef} className="splatv-canvas" tabIndex={0} aria-label={ftgsPly ? 'FreeTimeGS PLY 4D view' : 'SplaTV 3D view'} onContextMenu={(event) => {
-        event.preventDefault(); const view = captureView(); if (view) setCtxMenu({ x: event.clientX, y: event.clientY, view });
-      }} />
+      <canvas ref={canvasRef} className="splatv-canvas" tabIndex={0} aria-label={ftgsPly ? 'FreeTimeGS PLY 4D view' : 'SplaTV 3D view'} />
+      {statsText && <span className="splatv-stats">{statsText}</span>}
+      {progress && <div className="splatv-download" role="status">
+        <span>{progress.phase === 'downloading'
+          ? (progress.totalBytes > 0
+            ? `下载中 ${Math.floor(progress.loadedBytes / progress.totalBytes * 100)}%`
+            : `下载中${progress.loadedBytes ? ` · 已接收 ${formatFileSize(progress.loadedBytes)}` : ''}`)
+          : progress.phase === 'processing' ? '解析 / 首次排序中…'
+            : progress.phase === 'cancelled' ? '下载已中断' : '加载失败'}</span>
+        {['downloading', 'processing'].includes(progress.phase) && <progress
+          aria-label="模型下载进度" max={progress.totalBytes > 0 && progress.phase === 'downloading' ? progress.totalBytes : undefined}
+          value={progress.totalBytes > 0 && progress.phase === 'downloading' ? progress.loadedBytes : undefined} />}
+      </div>}
       {showHud && <aside className="splatv-hud" aria-live="polite">
         <div>Build {__VIEWER_BUILD_ID__}</div>
         <div><b>{status}</b></div>
@@ -249,9 +278,9 @@ export default function SplatvBenchmark() {
         <div>高斯 {vertexCount?.toLocaleString('en-US') ?? '—'}</div>
         <div>文件 {formatBytes(fileSize)}</div>
         <div>{firstFrameMs === null ? `耗时 ${(elapsed / 1000).toFixed(1)} s` : `首帧 ${(firstFrameMs / 1000).toFixed(2)} s`}</div>
-        <div className="splatv-help">拖拽旋转 · 滚轮缩放</div>
+        <div className="splatv-help">左键旋转 · 右键平移 · 滚轮缩放 · Shift 加速 · +/− 调速 · Q/E 滚转 · Space 上升 · Option/Alt 下降</div>
       </aside>}
-      {(staticPly || ftgsPly) && status.startsWith('加载失败') && <div className="splatv-hud" role="alert">{status}</div>}
+      {(staticPly || ftgsPly || reloadModel) && status.startsWith('加载失败') && <div className="splatv-hud" role="alert">{status}</div>}
       {!staticPly && <div className="splatv-time-control nodrag nowheel" ref={timelineRef} tabIndex={0} aria-label={ftgsPly ? 'FTGS 归一化时间轴 0–1' : '时间轴交互区域'}>
         <span ref={playback.labelRef}>{playback.initial.mode === 'auto' ? '自动' : '手动'} {playback.initial.time.toFixed(2)}</span>
         <div className="splatv-time-track" ref={playback.trackRef}
@@ -268,20 +297,23 @@ export default function SplatvBenchmark() {
       <HoloEngineRuntime
         suspended={activeFocus === null}
         redrawVersion={redrawVersion}
+        requestRenderRef={requestRenderRef}
         canvasRef={canvasRef}
         sceneManager={sceneManager}
         cameraMode="orbit"
+        navigation={navigation}
         fourDGaussianTime={0.5}
         fourDGaussianTimeRef={playback.timeRef}
         showGrid={helpers === 'both'}
         showAxes={helpers !== 'off'}
         onCameraStateReady={setCameraState}
         onLoadComplete={loaded}
+        onDownloadProgress={downloadProgress}
+        modelRefresh={reloadModel}
         onError={loadError}
       />
-      {ctxMenu && <ViewContextMenu
-        x={ctxMenu.x} y={ctxMenu.y} onClose={() => setCtxMenu(null)}
-        onCopy={() => navigator.clipboard?.writeText(JSON.stringify(ctxMenu.view, null, 2))}
+      <ViewContextMenu
+        menu={ctxMenu} onClose={() => setCtxMenu(null)}
         onSetDefault={() => {
           setWorkflowView(ctxMenu.view);
           if (workflowManaged) publishView(ctxMenu.view);
@@ -293,8 +325,8 @@ export default function SplatvBenchmark() {
           if (workflowManaged) publishView(null);
           else localStorage.removeItem(DEFAULT_VIEW_STORAGE_KEY);
         }}
-        hasDefault={workflowManaged ? !!workflowView : !!localStorage.getItem(DEFAULT_VIEW_STORAGE_KEY)}
-      />}
+        hasDefault={!!ctxMenu && (workflowManaged ? !!workflowView : !!localStorage.getItem(DEFAULT_VIEW_STORAGE_KEY))}
+      />
     </main>
   );
 }

@@ -1,0 +1,10 @@
+export const BUS: string;
+export const TIMELINE_TOPIC: string;
+export const MAX_JSON_BYTES: number;
+export const MAX_TOPICS: number;
+export function validTopic(topic: unknown): topic is string;
+export function validProgress(progress: unknown): progress is number;
+export function decodePayload(json: unknown): { value: unknown } | undefined;
+export function encodePayload(value: unknown): string | undefined;
+export function busMessage(op: string, fields?: Record<string, unknown>): Record<string, unknown>;
+export function newSession(): string;

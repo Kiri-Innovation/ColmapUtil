@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import pkg from './package.json';
 
 const viewerBuild = `sv-${Date.now().toString(36)}`;
@@ -10,6 +11,13 @@ export default defineConfig({
     name: 'viewer-build-info',
     generateBundle() {
       this.emitFile({ type: 'asset', fileName: 'build-info.json', source: JSON.stringify({ build: viewerBuild }) });
+      for (const [fileName, sourceName] of [
+        ['timeline-sync.js', 'timelineSync.js'],
+        ['viewerBus.js', 'viewerBus.js'],
+        ['viewerBusProtocol.js', 'viewerBusProtocol.js'],
+      ]) {
+        this.emitFile({ type: 'asset', fileName, source: readFileSync(new URL(`./src/${sourceName}`, import.meta.url)) });
+      }
     },
   }],
 

@@ -32,6 +32,9 @@ import { OverlayUI } from './OverlayUI';
 import { ViewContextMenu } from '../common/ViewContextMenu';
 import { useAppContext, useSelection, useNavigation, useUI } from '@/AppContext';
 import { useSetting, settings } from '../../utils/settings';
+import { DEFAULT_KEYBOARD_SPEED, useViewerNavigation } from '../../HoloEngineRuntime/src/hooks/useViewerNavigation';
+import { restoreViewerOrientation } from '../../viewerCameraFrame';
+import { panViewerCamera, useViewerRightDrag } from '../../useViewerRightDrag';
 import { ImageTextureManager } from './ImageTextureManager.js';
 import { cameraWorldPositionFromPose, cameraWorldQuatFromPose } from '../../utils/colmapTransforms';
 import { resolveImageFromLoaded } from '../../utils/imageFileUtils';
@@ -199,7 +202,6 @@ export function ColmapVisualizer() {
   const [hoveredGaussianCardPos, setHoveredGaussianCardPos] = useState(null);
   // matchedImageIds for 3D hover (from useMemo below)
   const [matchedImageIds, setMatchedImageIds] = useState(new Set());
-  const mouseDownPos = useRef(null);
   const focusedImageIdRef = useRef(null);
 
   const defaultCamera = useMemo(() => ({ ...DEFAULT_CAMERA }), []);
@@ -303,10 +305,12 @@ export function ColmapVisualizer() {
   }, [colmapData]);
 
   const baseSpeedMultiplier = magnitudeD > 0 ? _SPEED_MULTIPLIER * magnitudeD : 0.5;
-  const speedScale = typeof cameraSpeedScale === 'number' && Number.isFinite(cameraSpeedScale)
+  const getKeyboardSpeed = useCallback(() => settings.camera.get('cameraSpeedScale'), []);
+  const setKeyboardSpeed = useCallback(value => settings.camera.set('cameraSpeedScale', value), []);
+  const navigation = useViewerNavigation(canvasRef, { getSpeed: getKeyboardSpeed, setSpeed: setKeyboardSpeed });
+  navigation.configuredSpeed = Number.isFinite(cameraSpeedScale)
     ? Math.max(0.1, Math.min(10, cameraSpeedScale))
-    : 1;
-  const cameraSpeedMultiplier = baseSpeedMultiplier * speedScale;
+    : DEFAULT_KEYBOARD_SPEED;
 
   // Camera control: orbit vs FPS hook by store
   const isOrbitMode = cameraMode === 'orbit';
@@ -322,8 +326,10 @@ export function ColmapVisualizer() {
     0, // worldUpPitchAdjust
     null, // onNotifyUserInput
     false, // disableLeftMouseButton
-    cameraSpeedMultiplier, // 无 Colmap 时为 0.5，有 Colmap 时为 _SPEED_MULTIPLIER * magnitudeD
-    !isOrbitMode
+    baseSpeedMultiplier,
+    !isOrbitMode,
+    null, // onFovDelta
+    navigation
   );
   
   const orbitControls = useOrbitCameraControl(
@@ -337,10 +343,11 @@ export function ColmapVisualizer() {
     0, // worldUpPitchAdjust
     null, // onNotifyUserInput
     false, // disableLeftMouseButton
-    cameraSpeedMultiplier,
+    baseSpeedMultiplier,
     12.69, // initialOrbitRadius — matches FACTORY_VIEW.orbitRadius
     0.6, // minOrbitRadius
-    isOrbitMode
+    isOrbitMode,
+    navigation
   );
   
   const { updateCameraFromInput: fpsUpdateCameraFromInput, focusOnTarget: fpsFocusOnTarget } = fpsControls;
@@ -1236,6 +1243,7 @@ export function ColmapVisualizer() {
         mode: 'orbit',
         pos: [...pos],
         up: cam.worldUp,
+        cameraFrame: cam.navigationFrame,
         yaw,
         pitch,
         fov,
@@ -1250,6 +1258,7 @@ export function ColmapVisualizer() {
       v: 2,
       mode: 'fps',
       pos: [...pos],
+      cameraFrame: cam.navigationFrame,
       yaw: cam._yawRad ?? cam.yawRad ?? 0,
       pitch: cam._pitchRad ?? cam.pitchRad ?? 0,
       fov,
@@ -1291,21 +1300,9 @@ export function ColmapVisualizer() {
         // Reconstruct camera position and orientation from orbit geometry.
         // forwardHorizontalRef = [-sin(yaw), 0, -cos(yaw)]  (yaw=0 → looking in -Z)
         const fwdH = [-Math.sin(yaw), 0, -Math.cos(yaw)];
-        const cosPitch = Math.cos(pitch);
-        const sinPitch = Math.sin(pitch);
-        // Full forward = fwdH pitched by pitch (worldUp contribution = sinPitch * [0,1,0])
-        const fwd = [fwdH[0] * cosPitch, sinPitch, fwdH[2] * cosPitch];
-        cam._position = [
-          target[0] - fwd[0] * radius,
-          target[1] - fwd[1] * radius,
-          target[2] - fwd[2] * radius,
-        ];
-        cam._forwardHorizontalRef = fwdH;
-        cam._yawRad = 0;
-        cam._pitchRad = pitch;
-        cam._cacheInvalid = true;
-        cam._rotationCache = null;
-        cam._viewMatrixCache = null;
+        restoreViewerOrientation(cam, view, fwdH, 0, pitch);
+        const forward = cam.rotation.map(row => row[2]);
+        cam.position = target.map((value, i) => value - forward[i] * radius);
         viewMatrixRef.current = cam.viewMatrix;
         if (view.fov !== undefined && view.fov !== cameraFov) setCameraFov(view.fov);
         if (orbitTargetRef) orbitTargetRef.current = [...target];
@@ -1313,12 +1310,14 @@ export function ColmapVisualizer() {
         orbitControls.orbitTargetDistanceRef.current = radius;
       } else {
         // FPS mode
-        if (view.pos) cam._position = [...view.pos];
-        if (view.yaw !== undefined) cam._yawRad = view.yaw;
-        if (view.pitch !== undefined) cam._pitchRad = view.pitch;
-        cam._cacheInvalid = true;
-        cam._rotationCache = null;
-        cam._viewMatrixCache = null;
+        if (view.pos) cam.position = view.pos;
+        restoreViewerOrientation(cam, view, [0, 0, -1], view.yaw ?? 0, view.pitch ?? 0);
+        // A saved Fly view can be restored while the viewer is in Orbit.
+        // Align its latent pivot before the first zoom or rotation.
+        const radius = orbitDistanceRef.current;
+        const forward = cam.rotation.map(row => row[2]);
+        orbitTargetRef.current = cam.position.map((value, i) => value + forward[i] * radius);
+        orbitControls.orbitTargetDistanceRef.current = radius;
         viewMatrixRef.current = cam.viewMatrix;
         if (view.fov !== undefined && view.fov !== cameraFov) setCameraFov(view.fov);
       }
@@ -1371,24 +1370,20 @@ export function ColmapVisualizer() {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []); // mount only
 
-  const handleContextMenu = useCallback((e) => {
-    e.preventDefault();
-    const view = captureView();
-    if (view) setCtxMenu({ x: e.clientX, y: e.clientY, view });
-  }, [captureView]);
-
-  const handleMouseDown = useCallback((e) => {
-    if (e.button === 2) {
-      mouseDownPos.current = { x: e.clientX, y: e.clientY };
-    }
-  }, []);
-
-  const handleMouseUp = useCallback(() => {
-    setTimeout(() => {
-      mouseDownPos.current = null;
-      isDraggingRef.current = false;
-    }, 0);
-  }, []);
+  useViewerRightDrag(canvasRef, {
+    navigation,
+    pan(dx, dy, canvas) {
+      const camera = cameraRef.current;
+      if (!panViewerCamera(camera, orbitTargetRef, viewMatrixRef.current,
+        projectionMatrixRef.current, canvas, dx, dy, orbitDistanceRef.current)) return false;
+      viewMatrixRef.current = camera.viewMatrix;
+      return true;
+    },
+    openMenu(event) {
+      const view = captureView();
+      if (view) setCtxMenu({ x: event.clientX, y: event.clientY, view });
+    },
+  });
 
   // Detect hovered frustum
   const detectHoveredFrustum = useCallback((mouseX, mouseY) => {
@@ -1498,8 +1493,6 @@ export function ColmapVisualizer() {
     return closestHit;
   }, [frustums, showFrustumWireframes, cameraScale, cameraFov]);
 
-  // Track camera drag
-  const isDraggingRef = useRef(false);
   const lastMousePosRef = useRef(null);
   const lastPointHoverTimeRef = useRef(0);
 
@@ -1583,23 +1576,16 @@ export function ColmapVisualizer() {
   const handleMouseMove = useCallback((e) => {
     // Camera and point cloud hover
 
-    // Detect drag (mouse down + move)
-    if (mouseDownPos.current) {
-      const dx = Math.abs(e.clientX - mouseDownPos.current.x);
-      const dy = Math.abs(e.clientY - mouseDownPos.current.y);
-      const DRAG_THRESHOLD = 5;
-      if (dx > DRAG_THRESHOLD || dy > DRAG_THRESHOLD) {
-        isDraggingRef.current = true;
-        if (hoveredImageId !== null) {
-          setHoveredImageId(null);
-          setHoveredImageCardPos(null);
-        }
-        document.body.style.cursor = '';
-        return;
+    if (e.buttons & 2) {
+      if (hoveredImageId !== null) {
+        setHoveredImageId(null);
+        setHoveredImageCardPos(null);
       }
+      if (hoveredGaussian !== null) setHoveredGaussian(null);
+      document.body.style.cursor = '';
+      return;
     }
 
-    isDraggingRef.current = false;
     lastMousePosRef.current = { x: e.clientX, y: e.clientY };
 
     // Prefer camera hover (skip point if camera hovered)
@@ -1669,11 +1655,6 @@ export function ColmapVisualizer() {
   }, [selectedImageId]);
 
   const handleClick = useCallback((e) => {
-    if (isDraggingRef.current) {
-      isDraggingRef.current = false;
-      return;
-    }
-
     const cameraControls = !isOrbitMode ? fpsControls : orbitControls;
     if (cameraControls?.hasDragged?.current) {
       return;
@@ -1793,9 +1774,6 @@ export function ColmapVisualizer() {
       ref={containerRef}
       className="w-full h-full relative isolate"
       style={{ backgroundColor }}
-      onContextMenu={handleContextMenu}
-      onMouseDown={handleMouseDown}
-      onMouseUp={handleMouseUp}
     >
       <canvas
         ref={canvasRef}
@@ -1812,55 +1790,34 @@ export function ColmapVisualizer() {
         onDoubleClick={handleDoubleClick}
       />
       <OverlayUI />
-      {ctxMenu && (
-        <ViewContextMenu
-          x={ctxMenu.x}
-          y={ctxMenu.y}
-          onClose={() => setCtxMenu(null)}
-          onCopy={() => {
-            const json = JSON.stringify(ctxMenu.view, null, 2);
-            (navigator.clipboard?.writeText(json) ?? Promise.reject())
-              .then(() => addToast({ message: '视角已复制到剪贴板', type: 'success', duration: 1500 }))
-              .catch(() => {
-                try {
-                  const ta = document.createElement('textarea');
-                  ta.value = json;
-                  document.body.appendChild(ta);
-                  ta.select();
-                  document.execCommand('copy');
-                  document.body.removeChild(ta);
-                  addToast({ message: '视角已复制到剪贴板', type: 'success', duration: 1500 });
-                } catch (_) {
-                  addToast({ message: '复制失败，请手动复制', type: 'error', duration: 2000 });
-                }
-              });
-          }}
-          onSetDefault={() => {
-            if (workflowViewManaged) {
-              setWorkflowView(ctxMenu.view);
-              publishWorkflowView(ctxMenu.view);
-            } else {
-              localStorage.setItem('colmaputil.default_view', JSON.stringify(ctxMenu.view));
-            }
-            addToast({ message: '已设为默认视角', type: 'success', duration: 1500 });
-          }}
-          onResetDefault={() => {
-            if (workflowViewManaged) {
-              setWorkflowView(null);
-              applyView(workflowFactoryRef.current);
-              publishWorkflowView(null);
-            } else {
-              localStorage.removeItem('colmaputil.default_view');
-              applyView(FACTORY_VIEW);
-            }
-            addToast({ message: '已重置默认视角', type: 'info', duration: 1500 });
-          }}
-          hasDefault={workflowViewManaged ? !!workflowView : !!localStorage.getItem('colmaputil.default_view')}
-        />
-      )}
+      <ViewContextMenu
+        menu={ctxMenu}
+        onClose={() => setCtxMenu(null)}
+        onSetDefault={() => {
+          if (workflowViewManaged) {
+            setWorkflowView(ctxMenu.view);
+            publishWorkflowView(ctxMenu.view);
+          } else {
+            localStorage.setItem('colmaputil.default_view', JSON.stringify(ctxMenu.view));
+          }
+          addToast({ message: '已设为默认视角', type: 'success', duration: 1500 });
+        }}
+        onResetDefault={() => {
+          if (workflowViewManaged) {
+            setWorkflowView(null);
+            applyView(workflowFactoryRef.current);
+            publishWorkflowView(null);
+          } else {
+            localStorage.removeItem('colmaputil.default_view');
+            applyView(FACTORY_VIEW);
+          }
+          addToast({ message: '已重置默认视角', type: 'info', duration: 1500 });
+        }}
+        hasDefault={!!ctxMenu && (workflowViewManaged ? !!workflowView : !!localStorage.getItem('colmaputil.default_view'))}
+      />
       {/* Image plane textures driven by ImageTextureManager in useEffect */}
       {/* Hover card: camera info */}
-      {hoveredImageInfo && hoveredImageCardPos && !isDraggingRef.current && (
+      {hoveredImageInfo && hoveredImageCardPos && (
         <div
           style={{
             position: 'fixed',
@@ -1907,7 +1864,7 @@ export function ColmapVisualizer() {
         </div>
       )}
       {/* Hover card: point info */}
-      {hoveredGaussian && hoveredGaussianCardPos && !isDraggingRef.current && !hoveredImageInfo && (
+      {hoveredGaussian && hoveredGaussianCardPos && !hoveredImageInfo && (
         <div
           style={{
             position: 'fixed',

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useTimelineSync } from './useTimelineSync.js';
 
 export const PLAYBACK_STORAGE_KEY = 'colmaputil.splatv.playback';
 export function restorePlayback(raw) {
@@ -22,7 +23,7 @@ export function advancePlayback(value, direction, seconds, period) {
 }
 
 /** Viewer-owned animation; no React state updates in the frame loop. */
-export function useSplatvPlayback(period, enabled = true, initiallySuspended = false, storageKey = PLAYBACK_STORAGE_KEY) {
+export function useSplatvPlayback(period, enabled = true, initiallySuspended = false, storageKey = PLAYBACK_STORAGE_KEY, requestRender) {
   const [suspended, setSuspended] = useState(initiallySuspended);
   const wasRunning = useRef(false);
   const [initial] = useState(() => {
@@ -40,6 +41,15 @@ export function useSplatvPlayback(period, enabled = true, initiallySuspended = f
   const trackRef = useRef(null);
   const thumbRef = useRef(null);
   const labelRef = useRef(null);
+
+  const sync = useTimelineSync(enabled, value => {
+    if (drag.current) return;
+    timeRef.current = value;
+    last.current = performance.now();
+    paint();
+    // The recipient may be unfocused, with neither playback nor renderer RAF running.
+    requestRender?.();
+  });
 
   function save() {
     if (!enabled) return;
@@ -69,6 +79,12 @@ export function useSplatvPlayback(period, enabled = true, initiallySuspended = f
     clearTimeout(saveTimer.current);
     if (changedMode) save();
     else saveTimer.current = setTimeout(save, 300);
+  }
+  function adjust(delta, wheelEvent) {
+    if (!Number.isFinite(delta)) return;
+    const before = timeRef.current;
+    manual(before + delta);
+    if (wheelEvent && timeRef.current !== before) sync(wheelEvent, timeRef.current);
   }
   function resume(event) {
     event.preventDefault();
@@ -141,6 +157,7 @@ export function useSplatvPlayback(period, enabled = true, initiallySuspended = f
     const start = drag.current;
     if (start?.id !== event.pointerId) return;
     manual(start.value + (event.clientX - start.x) / start.width);
+    sync(event, timeRef.current);
   }
   function pointerEnd(event) {
     if (drag.current?.id === event.pointerId) { drag.current = null; save(); }
@@ -153,5 +170,5 @@ export function useSplatvPlayback(period, enabled = true, initiallySuspended = f
     event.stopPropagation();
     manual(event.key === 'Home' ? 0 : event.key === 'End' ? 1 : timeRef.current + steps[event.key]);
   }
-  return { initial, timeRef, setSuspended, trackRef, thumbRef, labelRef, pointerDown, pointerMove, pointerEnd, keyDown, resume, adjust: delta => manual(timeRef.current + delta) };
+  return { initial, timeRef, setSuspended, trackRef, thumbRef, labelRef, pointerDown, pointerMove, pointerEnd, keyDown, resume, adjust };
 }
